@@ -28,7 +28,7 @@ streamlit run app.py
 2. Upload `app.py`, `requirements.txt`, and `README.md` to the repository root.
 3. In Streamlit Community Cloud, create a new app from that repository.
 4. Set the main file path to `app.py`.
-5. Deploy.
+5. Deploy or reboot the app after every code update.
 
 ## Model summary
 
@@ -49,10 +49,19 @@ v'_i(t) = v_i(t) - v_ref(t)
 
 where `ref` is the selected body fixed in the right panel.
 
+## On-the-fly recompute
+
+This version recomputes the cached numerical solution automatically when physical or numerical controls change. There is no `Apply and recompute` button. Streamlit reruns the script after a widget change, and the cached solver is reused whenever the simulation-defining inputs have not changed.
+
+Visual controls such as marker size, trail length, animation-frame count, and GIF settings do not change the ODE solution.
+
+## GIF export
+
+The app can export a downloadable animated GIF from the currently computed simulation. The GIF contains both panels: barycentric coordinates and body-fixed coordinates. It is rendered server-side with Matplotlib and Pillow, so generation can take some time on Streamlit Community Cloud. Start with 60--80 frames.
+
 ## Notes
 
 - English/Czech interface.
 - Reset preserves the selected language.
-- Physical parameters are changed through `Apply and recompute`.
-- Visual parameters can be changed without reintegrating the ODE.
 - The initial orbits are simplified circular orbits, not date-specific JPL Horizons ephemerides.
+- The app is an educational reference-frame visualization, not a precision ephemeris tool.

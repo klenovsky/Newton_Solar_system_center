@@ -21,8 +21,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 import math
+import tempfile
 
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation, PillowWriter
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
@@ -101,7 +106,7 @@ AXIS_MODES = ("Fixed by selected region", "Fit full computed trajectory")
 UI_TEXT = {
     "en": {
         "title": "Solar-System reference frames: barycentric Newton solution vs. body-fixed view",
-        "build": "Build: reference-frame Solar System v1",
+        "build": "Build: reference-frame Solar System v2 (on-the-fly recompute + GIF export)",
         "presets": "Presets",
         "reset": "Reset to initial values",
         "what": "What this app computes",
@@ -122,7 +127,8 @@ UI_TEXT = {
         "mass_scaling": "Individual mass scaling",
         "distance_scaling": "Individual distance scaling",
         "apply": "Apply and recompute",
-        "apply_help": "Change physical sliders freely; trajectories are recomputed only after pressing Apply and recompute.",
+        "apply_help": "Changes to physical sliders now recompute the trajectories automatically on the next Streamlit rerun. No Apply button is required.",
+        "auto_recompute_note": "Auto recompute is enabled: changing a physical slider immediately triggers a new cached numerical solution.",
         "visual": "Visual controls",
         "trail": "Trail length [frames]",
         "progressive": "Progressive trails",
@@ -155,10 +161,15 @@ UI_TEXT = {
         "axis_caption": "In fixed mode, the box is set by the selected region or the fixed half-width. In fit mode, it encloses the computed trajectories in both panels.",
         "download": "Download protocol TXT",
         "export": "Export",
+        "gif_frames": "Animated GIF frames",
+        "gif_fps": "GIF frame rate [fps]",
+        "generate_gif": "Generate downloadable GIF video",
+        "download_gif": "Download GIF video",
+        "gif_help": "GIF rendering is done on the server with Matplotlib/Pillow. It may take some time on Streamlit Cloud; start with 60--80 frames.",
     },
     "cs": {
         "title": "Vztažné soustavy ve Sluneční soustavě: barycentrické Newtonovo řešení vs. pohled z vybraného tělesa",
-        "build": "Build: reference-frame Solar System v1",
+        "build": "Build: reference-frame Solar System v2 (on-the-fly recompute + GIF export)",
         "presets": "Přednastavení",
         "reset": "Obnovit výchozí hodnoty",
         "what": "Co tato aplikace počítá",
@@ -179,7 +190,8 @@ UI_TEXT = {
         "mass_scaling": "Škálování hmotností",
         "distance_scaling": "Škálování vzdáleností",
         "apply": "Použít a přepočítat",
-        "apply_help": "Fyzikální slidery lze měnit libovolně; trajektorie se přepočítají až po stisku Použít a přepočítat.",
+        "apply_help": "Změny fyzikálních sliderů nyní automaticky spustí nový cachovaný numerický výpočet při dalším rerunu Streamlitu. Tlačítko Použít není potřeba.",
+        "auto_recompute_note": "Automatický přepočet je zapnutý: změna fyzikálního slideru ihned vyvolá nové cachované numerické řešení.",
         "visual": "Vizuální ovládání",
         "trail": "Délka stopy [snímky]",
         "progressive": "Progresivní stopy",
@@ -212,6 +224,11 @@ UI_TEXT = {
         "axis_caption": "V pevném režimu je box určen vybranou oblastí nebo pevnou polovinou šířky. V režimu fit zahrne spočtené trajektorie v obou panelech.",
         "download": "Stáhnout protokol TXT",
         "export": "Export",
+        "gif_frames": "Počet snímků animovaného GIFu",
+        "gif_fps": "Snímková frekvence GIFu [fps]",
+        "generate_gif": "Vygenerovat stažitelný GIF",
+        "download_gif": "Stáhnout GIF video",
+        "gif_help": "GIF se renderuje na serveru pomocí Matplotlib/Pillow. Na Streamlit Cloud to může chvíli trvat; začněte např. s 60--80 snímky.",
     },
 }
 
@@ -607,6 +624,8 @@ DEFAULT_UI: dict[str, object] = {
     "planet_max": 13.0,
     "max_animation_frames": 180,
     "frame_duration_ms": 45,
+    "gif_frame_count": 80,
+    "gif_fps": 12,
 }
 
 for pname in PLANET_NAMES:
@@ -681,6 +700,111 @@ def generate_protocol(
     return "\n".join(lines) + "\n"
 
 
+
+def render_reference_frame_gif(
+    times: np.ndarray,
+    frames_left: np.ndarray,
+    frames_right: np.ndarray,
+    visible_indices: Sequence[int],
+    reference_body: str,
+    trail_frames: int,
+    progressive_trails: bool,
+    sizes: Sequence[float],
+    axis_limits: tuple[float, float],
+    gif_frame_count: int,
+    gif_fps: int,
+    lang: str,
+) -> bytes:
+    """Render the current reference-frame simulation as a downloadable GIF.
+
+    The interactive Plotly chart is excellent for browser-side exploration, but
+    Streamlit cannot directly record that view as a file.  This helper therefore
+    renders a lightweight two-panel Matplotlib animation on demand and encodes it
+    with Pillow.  It uses the already-computed Newtonian trajectory; no new ODE
+    integration is performed for the GIF.
+    """
+    if len(times) < 2:
+        raise ValueError("At least two frames are required for GIF export.")
+
+    gif_frame_count = int(max(2, min(gif_frame_count, len(times))))
+    gif_fps = int(max(1, gif_fps))
+    selected = np.linspace(0, len(times) - 1, gif_frame_count).astype(int)
+    selected = np.unique(selected)
+
+    title_left = tr(lang, "left_title")
+    title_right = tr(lang, "right_title", body=body_display_name(reference_body, lang))
+    main_title = tr(lang, "fig_title")
+    labels = [body_display_name(BODIES[i], lang) for i in visible_indices]
+
+    axis_min, axis_max = axis_limits
+    fig = plt.figure(figsize=(12.6, 6.2), dpi=110)
+    ax_l = fig.add_subplot(1, 2, 1, projection="3d")
+    ax_r = fig.add_subplot(1, 2, 2, projection="3d")
+    axes = (ax_l, ax_r)
+    for ax, title in zip(axes, (title_left, title_right)):
+        ax.set_title(title)
+        ax.set_xlim(axis_min, axis_max)
+        ax.set_ylim(axis_min, axis_max)
+        ax.set_zlim(axis_min, axis_max)
+        ax.set_xlabel("x [AU]")
+        ax.set_ylabel("y [AU]")
+        ax.set_zlabel("z [AU]")
+        ax.view_init(elev=22.0, azim=45.0)
+        try:
+            ax.set_box_aspect((1, 1, 1))
+        except Exception:
+            pass
+
+    line_sets: list[list[object]] = []
+    marker_sets: list[list[object]] = []
+    label_sets: list[list[object]] = []
+    for ax in axes:
+        model_lines = []
+        model_markers = []
+        model_labels = []
+        for idx, label, marker_size in zip(visible_indices, labels, sizes):
+            color = BODIES[idx].color
+            (line,) = ax.plot([], [], [], color=color, linewidth=1.25, alpha=0.85)
+            (marker,) = ax.plot([], [], [], marker="o", linestyle="None", color=color, markersize=max(2.0, 0.85 * float(marker_size)))
+            text = ax.text(0.0, 0.0, 0.0, label, fontsize=7, color="black", ha="left", va="bottom")
+            model_lines.append(line)
+            model_markers.append(marker)
+            model_labels.append(text)
+        line_sets.append(model_lines)
+        marker_sets.append(model_markers)
+        label_sets.append(model_labels)
+
+    time_text = fig.text(0.5, 0.965, "", ha="center", va="top", fontsize=12)
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+
+    def update(k: int):
+        fidx = int(selected[k])
+        sl = trail_indices(fidx, trail_frames, progressive_trails)
+        for model_index, frames in enumerate((frames_left, frames_right)):
+            for local_i, idx in enumerate(visible_indices):
+                xyz = frames[sl, idx, :]
+                line_sets[model_index][local_i].set_data_3d(xyz[:, 0], xyz[:, 1], xyz[:, 2])
+                p = frames[fidx, idx, :]
+                marker_sets[model_index][local_i].set_data_3d([p[0]], [p[1]], [p[2]])
+                label = label_sets[model_index][local_i]
+                offset = 0.012 * max(abs(axis_min), abs(axis_max), 1.0)
+                label.set_position((p[0] + offset, p[1] + offset))
+                label.set_3d_properties(p[2] + offset, zdir="z")
+        time_text.set_text(f"{main_title}: t = {times[fidx]:.2f} yr")
+        artists = []
+        for group in line_sets + marker_sets + label_sets:
+            artists.extend(group)
+        return artists + [time_text]
+
+    anim = FuncAnimation(fig, update, frames=len(selected), interval=1000.0 / gif_fps, blit=False)
+    with tempfile.NamedTemporaryFile(suffix=".gif", delete=True) as tmp:
+        anim.save(tmp.name, writer=PillowWriter(fps=gif_fps))
+        tmp.seek(0)
+        data = tmp.read()
+    plt.close(fig)
+    return data
+
+
 # =============================================================================
 # Model description
 # =============================================================================
@@ -729,10 +853,11 @@ Jde tedy o změnu souřadnic, nikoli o změnu fyziky.
 
 ### Používání aplikace
 1. V levém panelu zvolte těleso, které má být fixováno v pravém grafu.
-2. Fyzikální parametry, například hmotnosti, vzdálenosti, délku simulace nebo toleranci řešiče, změňte ve formuláři a stiskněte **Použít a přepočítat**.
+2. Fyzikální parametry, například hmotnosti, vzdálenosti, délku simulace nebo toleranci řešiče, měňte přímo v levém panelu. Aplikace je přepočítá automaticky při změně hodnoty.
 3. Vizuální parametry, například velikost bodů nebo délku stopy, lze měnit bez nové integrace.
 4. Tlačítko **Reset** obnoví výchozí hodnoty, ale zachová aktuálně zvolený jazyk.
 5. Animaci spouští tlačítko **Spustit** přímo v grafu Plotly.
+6. V sekci **Export** lze stáhnout textový protokol a vygenerovat animovaný GIF.
 
 ### Zdroje a omezení
 Hmotnosti a poloměry planet jsou založené na veřejných tabulkách NASA/JPL Solar System Dynamics. Počáteční dráhy jsou zjednodušené kruhové orbity z aproximovaných planetárních parametrů, nikoli přesná efemerida pro daný den. Pro přesné efemeridy je určen systém JPL Horizons. Tato aplikace je výuková vizualizace, ne profesionální efemeridový nástroj.
@@ -782,10 +907,11 @@ This is a coordinate change, not a change of physics.
 
 ### How to use the app
 1. Choose which body should be fixed in the right plot.
-2. Change physical parameters such as masses, distances, simulation time, or solver tolerances inside the form and press **Apply and recompute**.
+2. Change physical parameters such as masses, distances, simulation time, or solver tolerances directly in the sidebar. The app recomputes the solution automatically when the value changes.
 3. Visual parameters such as marker sizes or trail length can be changed without reintegrating the equations.
 4. **Reset** restores the defaults while preserving the currently selected language.
 5. Use the Plotly **Play** button to run the animation.
+6. In the **Export** section, download a text protocol or generate an animated GIF.
 
 ### Sources and limitations
 Planetary masses and radii are based on public NASA/JPL Solar System Dynamics tables. The initial orbits are simplified circular orbits built from approximate planetary parameters, not a date-specific ephemeris. For precision ephemerides, use JPL Horizons. This app is an educational visualization, not a professional ephemeris tool.
@@ -837,30 +963,27 @@ st.sidebar.slider(tr(LANG, "frame_duration"), 10, 200, key="frame_duration_ms", 
 with st.expander(tr(LANG, "what"), expanded=False):
     render_description(LANG)
 
-with st.sidebar.form("physical_controls"):
-    st.header(tr(LANG, "global"))
-    st.selectbox(tr(LANG, "displayed_region"), VIEW_OPTIONS, key="view", format_func=lambda v: view_label(v, LANG))
-    st.selectbox(tr(LANG, "axis_mode"), AXIS_MODES, key="axis_mode", format_func=lambda v: axis_mode_label(v, LANG))
-    st.slider(tr(LANG, "view_half_width"), 0.5, 80.0, key="view_half_width", step=0.5)
-    st.slider(tr(LANG, "sim_time"), 0.2, 250.0, key="total_years", step=0.2)
-    st.slider(tr(LANG, "frames"), 60, 1600, key="n_frames", step=20)
-    st.slider(tr(LANG, "max_step_days"), 0.1, 30.0, key="max_step_days", step=0.1)
-    st.slider(tr(LANG, "rtol"), -12.0, -4.0, key="log10_rtol", step=0.5)
-    st.slider(tr(LANG, "atol"), -14.0, -6.0, key="log10_atol", step=0.5)
-    st.slider(tr(LANG, "softening"), -10.0, -3.0, key="log10_softening", step=0.5)
+st.sidebar.header(tr(LANG, "global"))
+st.sidebar.info(tr(LANG, "auto_recompute_note"))
+st.sidebar.selectbox(tr(LANG, "displayed_region"), VIEW_OPTIONS, key="view", format_func=lambda v: view_label(v, LANG))
+st.sidebar.selectbox(tr(LANG, "axis_mode"), AXIS_MODES, key="axis_mode", format_func=lambda v: axis_mode_label(v, LANG))
+st.sidebar.slider(tr(LANG, "view_half_width"), 0.5, 80.0, key="view_half_width", step=0.5)
+st.sidebar.slider(tr(LANG, "sim_time"), 0.2, 250.0, key="total_years", step=0.2)
+st.sidebar.slider(tr(LANG, "frames"), 60, 1600, key="n_frames", step=20)
+st.sidebar.slider(tr(LANG, "max_step_days"), 0.1, 30.0, key="max_step_days", step=0.1)
+st.sidebar.slider(tr(LANG, "rtol"), -12.0, -4.0, key="log10_rtol", step=0.5)
+st.sidebar.slider(tr(LANG, "atol"), -14.0, -6.0, key="log10_atol", step=0.5)
+st.sidebar.slider(tr(LANG, "softening"), -10.0, -3.0, key="log10_softening", step=0.5)
 
-    st.subheader(tr(LANG, "mass_scaling"))
-    st.slider("Sun: log10(M/M_real)" if LANG == "en" else "Slunce: log10(M/M_real)", -2.0, 2.0, key="sun_mass_log10", step=0.05)
-    with st.expander(tr(LANG, "mass_scaling"), expanded=False):
-        for name in PLANET_NAMES:
-            st.slider(f"{body_display_name(name, LANG)}: log10(M/M_real)", -3.0, 4.0, key=f"mass_{name}", step=0.05)
+st.sidebar.subheader(tr(LANG, "mass_scaling"))
+st.sidebar.slider("Sun: log10(M/M_real)" if LANG == "en" else "Slunce: log10(M/M_real)", -2.0, 2.0, key="sun_mass_log10", step=0.05)
+with st.sidebar.expander(tr(LANG, "mass_scaling"), expanded=False):
+    for name in PLANET_NAMES:
+        st.slider(f"{body_display_name(name, LANG)}: log10(M/M_real)", -3.0, 4.0, key=f"mass_{name}", step=0.05)
 
-    with st.expander(tr(LANG, "distance_scaling"), expanded=False):
-        for name in PLANET_NAMES:
-            st.slider(f"{body_display_name(name, LANG)}: a/a_real", 0.10, 5.00, key=f"dist_{name}", step=0.05)
-
-    submitted = st.form_submit_button(tr(LANG, "apply"), use_container_width=True)
-    st.caption(tr(LANG, "apply_help"))
+with st.sidebar.expander(tr(LANG, "distance_scaling"), expanded=False):
+    for name in PLANET_NAMES:
+        st.slider(f"{body_display_name(name, LANG)}: a/a_real", 0.10, 5.00, key=f"dist_{name}", step=0.05)
 
 mass_logs = tuple(float(st.session_state[f"mass_{name}"]) for name in PLANET_NAMES)
 distance_scales = tuple(float(st.session_state[f"dist_{name}"]) for name in PLANET_NAMES)
@@ -962,5 +1085,33 @@ st.download_button(
     mime="text/plain",
     use_container_width=True,
 )
+
+st.slider(tr(LANG, "gif_frames"), 10, 240, key="gif_frame_count", step=10)
+st.slider(tr(LANG, "gif_fps"), 2, 30, key="gif_fps", step=1)
+st.caption(tr(LANG, "gif_help"))
+
+if st.button(tr(LANG, "generate_gif"), use_container_width=True):
+    with st.spinner(tr(LANG, "generate_gif")):
+        gif_bytes = render_reference_frame_gif(
+            times=times,
+            frames_left=frames,
+            frames_right=frames_shifted,
+            visible_indices=visible_indices,
+            reference_body=str(st.session_state["reference_body"]),
+            trail_frames=int(st.session_state["trail_frames"]),
+            progressive_trails=bool(st.session_state["progressive_trails"]),
+            sizes=sizes,
+            axis_limits=axis_limits,
+            gif_frame_count=int(st.session_state["gif_frame_count"]),
+            gif_fps=int(st.session_state["gif_fps"]),
+            lang=LANG,
+        )
+    st.download_button(
+        tr(LANG, "download_gif"),
+        data=gif_bytes,
+        file_name="solar_reference_frame_animation.gif",
+        mime="image/gif",
+        use_container_width=True,
+    )
 
 st.caption(tr(LANG, "source_note"))
